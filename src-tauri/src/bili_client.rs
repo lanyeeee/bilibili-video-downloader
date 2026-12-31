@@ -39,6 +39,12 @@ use crate::{
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 const REFERRER: &str = "https://www.bilibili.com/";
+const FALLBACK_UPOS_HOSTS: &[&str] = &[
+    "upos-sz-mirrorcoso1.bilivideo.com",
+    "upos-sz-mirrorcos.bilivideo.com",
+    "upos-sz-mirrorali.bilivideo.com",
+    "upos-sz-mirroralio1.bilivideo.com",
+];
 
 pub struct BiliClient {
     pub app: AppHandle,
@@ -812,21 +818,45 @@ impl BiliClient {
         start: u64,
         end: u64,
     ) -> eyre::Result<Bytes> {
-        let request = self
-            .media_client
-            .read()
+        let client = self.media_client.read().clone();
+        let range_header = format!("bytes={start}-{end}");
+
+        let http_resp = client
             .get(media_url)
-            .header("range", format!("bytes={start}-{end}"));
-        let http_resp = request.send().await?;
+            .header("range", range_header.as_str())
+            .send()
+            .await?;
         // 检查http响应状态码
         let status = http_resp.status();
-        if status != StatusCode::PARTIAL_CONTENT {
-            return Err(eyre!("预料之外的状态码({status})"));
+        if status == StatusCode::PARTIAL_CONTENT {
+            let bytes = http_resp.bytes().await?;
+            return Ok(bytes);
         }
 
-        let bytes = http_resp.bytes().await?;
+        if status == StatusCode::FORBIDDEN {
+            for fallback_url in build_fallback_upos_urls(media_url) {
+                let Ok(resp) = client
+                    .get(fallback_url.as_str())
+                    .header("range", range_header.as_str())
+                    .send()
+                    .await
+                else {
+                    continue;
+                };
+                if resp.status() == StatusCode::PARTIAL_CONTENT
+                    && let Ok(bytes) = resp.bytes().await
+                {
+                    tracing::warn!(
+                        original_url = media_url,
+                        fallback_url = fallback_url.as_str(),
+                        "原始节点返回403，已自动切换备用UPOS节点下载分片"
+                    );
+                    return Ok(bytes);
+                }
+            }
+        }
 
-        Ok(bytes)
+        Err(eyre!("预料之外的状态码({status})"))
     }
 
     #[instrument(level = "error", skip_all, fields(media_url = media_url))]
@@ -1105,6 +1135,30 @@ impl BiliClient {
 
         format!("SESSDATA={encoded}")
     }
+}
+
+fn build_fallback_upos_urls(media_url: &str) -> Vec<String> {
+    let Ok(parsed) = reqwest::Url::parse(media_url) else {
+        return Vec::new();
+    };
+    let Some(host) = parsed.host_str() else {
+        return Vec::new();
+    };
+    if !host.starts_with("upos-") {
+        return Vec::new();
+    }
+
+    let mut urls = Vec::new();
+    for &fallback_host in FALLBACK_UPOS_HOSTS {
+        if fallback_host == host {
+            continue;
+        }
+        let mut candidate = parsed.clone();
+        if candidate.set_host(Some(fallback_host)).is_ok() {
+            urls.push(candidate.to_string());
+        }
+    }
+    urls
 }
 
 fn create_api_client(app: &AppHandle) -> ClientWithMiddleware {
